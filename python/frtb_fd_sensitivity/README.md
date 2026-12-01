@@ -36,35 +36,51 @@ this is (h/2) G_k, with G_k = Σ CF DF t² w_k².
 
 ---
 
-# Part 2: random pricing pillars mapped to the FRTB grid
+# Part 2: random pricing pillars mapped to the FRTB grid (linear only)
 
-`python fd_vs_analytic_mapped.py` takes about 30 s. Writes `out_mapped/report.md`, `fig1..fig4*.png` and
-`out_mapped/frtb_level.parquet` (~15M rows; gitignored).
+`python fd_vs_analytic_mapped.py [--curve-extrap linear|flat]` takes about 15 s. Writes `out_mapped/report.md`,
+`fig1..fig4*.png` and `frtb_level.parquet` (~7M rows; gitignored). `--curve-extrap flat` writes `out_mapped_flat/`.
 
 ## Setup
-- The pricing curve is built on 16 random pillar sets, none of them on the FRTB grid. They run from 5 to 20
-  pillars, starting at 0.05–0.6y and ending at 14–63y.
-- Gaps are generated multiplicatively, with each adjacent-gap ratio in [1/4, 4] (`MAX_GAP_RATIO`).
-- A_j and F_j (1bp) are computed per pillar. The same linear map M then takes both to the FRTB tenors:
-  - **alloc:** s_k = Σ_j hat_k(τ_j) s_j, with linear extrapolation for pillars outside [0.25, 30]y.
-    This is PV01-preserving.
-  - **interp:** s_k = linear interpolation/extrapolation of the profile {(τ_j, s_j)} at T_k.
-    This is not PV01-preserving: the level depends on how dense the pillars are.
+- **Everything is linear interpolation with linear extrapolation.** Every target point uses at most two nodes:
+  the bracketing pair, or the two end nodes when it is outside the range.
+  - Pricing curve: linear in zero rates on 16 random pillar sets, none of them on the FRTB grid.
+    They have 6–15 pillars, starting at 0.05–0.4y and ending at 13–67y. Gaps are non-decreasing in tenor,
+    as in real curves.
+  - **alloc:** each pillar delta is split onto its two bracketing FRTB tenors, or the end pair (extrapolated)
+    outside [0.25, 30]y. This is PV01-preserving.
+  - **interp:** the pillar sensitivity profile is interpolated/extrapolated at each FRTB tenor, using two
+    pillars. This is not PV01-preserving.
 - Metric: e = 100·(FD/analytic − 1) %. N = ±1e6 only (e is exactly notional-invariant, see part 1).
   The absolute threshold is quoted per 1mm.
 
-## Results (primary filter |A_k|·1bp ≥ 1 per 1mm)
-F_k − A_k ≈ (h/2) Σ_j M_kj G_j, with G_j of the sign of N for every j, and A_k = Σ_j M_kj A_j.
-- **Linear curve, interpolated nodes** (all M_kj in [0,1]): e_k is a convex combination of pillar errors.
-  It stays within the pillar bound h·T/2, so max |e| = 0.15%. No inflation.
-- **Linear curve, extrapolated nodes** (M_kj < 0 or > 1): mixed signs, κ up to 2300.
-  - alloc: max |e| = 1.6% (20y node, from a 63y pillar).
-  - interp: max |e| = 4.3% (30y node), and sign(FD − A) ≠ sign(N) in 37% of these nodes.
-- **Spline curve:** the spline's own ± weights already give 11% (grid pillars) and 72% (random pillars,
-  before mapping). Mapping lifts the max to 60–95% and the q99 from 0.33% to 0.6–0.7%.
-  Extrapolated nodes are *not* the worst in this case.
-- With a materiality threshold of ≥ 5% of the bond's parallel PV01, max |e| is 0.2–0.7% (linear) and
-  about 3% (spline).
-- **Ill-conditioning warning:** without the gap-ratio constraint (log-uniform pillars, gap ratio up to 90),
-  natural-spline weights reach 19, and e reaches 460% before mapping and 5000% after. Even the central
-  difference is then off by 2.6%, because h·t·|w| is no longer small.
+## Results (filter |A|·1bp ≥ 1 per 1mm)
+The error at an FRTB tenor is the mapped sum of pillar errors, F_k − A_k ≈ (h/2) Σ_j M_kj G_j. Here
+G_j = Σ CF DF t² w_j² always has the sign of the position.
+- **No extrapolation anywhere** (all weights in [0,1]): e_k is a convex combination of cash-flow errors.
+  So |e_k| ≤ h·T_k/2, i.e. max 0.15%, the same as the grid baseline. Mapping alone does not inflate.
+- **Two separate effects of extrapolation:**
+  1. Weights > 1 stretch the bound linearly, to (h/2)·t·w. In this sweep that is ≤ 0.9%.
+  2. Negative weights create ± mixtures. A_k can nearly cancel while the error term does not, and the
+     relative error is amplified by the cancellation index κ = Σ|M| Σ|CF DF t w| / |A_k|. The bound
+     |e| ≤ (h/2)·max t|w|·κ is tight.
+- **Curve extrapolation** (cash flows beyond the last pillar) is the bigger driver:
+  - q99 rises to 1.5–2.1%; max 73% (alloc) and 238% (interp).
+  - The errors land on 5–15y, i.e. the tenors that receive the penultimate pillar. That pillar carries
+    +w for cash flows inside the range and −w for cash flows beyond it.
+- **Mapping extrapolation:**
+  - alloc (pillar beyond 30y): max 60% on the 20y tenor.
+  - interp (FRTB tenor beyond the last pillar): max 2.7%, and sign(FD − A) ≠ sign(N) in 64% of those cases.
+- **Materiality threshold** (max |e| for alloc / interp):
+
+  | Threshold (% of parallel PV01) | alloc | interp |
+  |---|---|---|
+  | ≥ 1% | 16.5% | 10.9% |
+  | ≥ 5% | 6.4% | 2.6% |
+  | ≥ 10% | 2.7% | 2.0% |
+
+  With flat curve extrapolation (`out_mapped_flat`) the same rows read 1.6% / 0.5%, 0.6% / 0.15%,
+  0.26% / 0.15%.
+- **Generator caveat:** gaps that shrink toward the end (e.g. last two pillars 0.09y apart) give
+  linear-extrapolation weights of ±58 at 30y, e up to 10⁴ %, and central differences off by 10%.
+  Real curve layouts avoid this, so the generator now forces non-decreasing gaps.
