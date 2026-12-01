@@ -33,3 +33,38 @@ this is (h/2) G_k, with G_k = Σ CF DF t² w_k².
    The curve values enter only through the DF tilt of the cash-flow weights, so this is a second-order effect.
 6. **Central differences** with the same h: max |ε| = 1.5e-6 (linear) and 6.5e-5 (spline), which is
    O(h²) as expected.
+
+---
+
+# Part 2: random pricing pillars mapped to the FRTB grid
+
+`python fd_vs_analytic_mapped.py` takes about 30 s. Writes `out_mapped/report.md`, `fig1..fig4*.png` and
+`out_mapped/frtb_level.parquet` (~15M rows; gitignored).
+
+## Setup
+- The pricing curve is built on 16 random pillar sets, none of them on the FRTB grid. They run from 5 to 20
+  pillars, starting at 0.05–0.6y and ending at 14–63y.
+- Gaps are generated multiplicatively, with each adjacent-gap ratio in [1/4, 4] (`MAX_GAP_RATIO`).
+- A_j and F_j (1bp) are computed per pillar. The same linear map M then takes both to the FRTB tenors:
+  - **alloc:** s_k = Σ_j hat_k(τ_j) s_j, with linear extrapolation for pillars outside [0.25, 30]y.
+    This is PV01-preserving.
+  - **interp:** s_k = linear interpolation/extrapolation of the profile {(τ_j, s_j)} at T_k.
+    This is not PV01-preserving: the level depends on how dense the pillars are.
+- Metric: e = 100·(FD/analytic − 1) %. N = ±1e6 only (e is exactly notional-invariant, see part 1).
+  The absolute threshold is quoted per 1mm.
+
+## Results (primary filter |A_k|·1bp ≥ 1 per 1mm)
+F_k − A_k ≈ (h/2) Σ_j M_kj G_j, with G_j of the sign of N for every j, and A_k = Σ_j M_kj A_j.
+- **Linear curve, interpolated nodes** (all M_kj in [0,1]): e_k is a convex combination of pillar errors.
+  It stays within the pillar bound h·T/2, so max |e| = 0.15%. No inflation.
+- **Linear curve, extrapolated nodes** (M_kj < 0 or > 1): mixed signs, κ up to 2300.
+  - alloc: max |e| = 1.6% (20y node, from a 63y pillar).
+  - interp: max |e| = 4.3% (30y node), and sign(FD − A) ≠ sign(N) in 37% of these nodes.
+- **Spline curve:** the spline's own ± weights already give 11% (grid pillars) and 72% (random pillars,
+  before mapping). Mapping lifts the max to 60–95% and the q99 from 0.33% to 0.6–0.7%.
+  Extrapolated nodes are *not* the worst in this case.
+- With a materiality threshold of ≥ 5% of the bond's parallel PV01, max |e| is 0.2–0.7% (linear) and
+  about 3% (spline).
+- **Ill-conditioning warning:** without the gap-ratio constraint (log-uniform pillars, gap ratio up to 90),
+  natural-spline weights reach 19, and e reaches 460% before mapping and 5000% after. Even the central
+  difference is then off by 2.6%, because h·t·|w| is no longer small.
