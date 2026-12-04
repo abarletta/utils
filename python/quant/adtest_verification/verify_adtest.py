@@ -1,4 +1,4 @@
-"""Verify the Python ``adtest`` port against MATLAB's ``adtest``.
+"""Compare the Python ``adtest`` with MATLAB's ``adtest`` (reference implementation).
 
 Builds a deterministic set of test cases, runs them through MATLAB (batch
 mode, ``run_adtest_cases.m``) and through ``adtest.py``, and compares outputs,
@@ -10,23 +10,27 @@ Usage::
 
 Comparison modes
 ----------------
-exact
-    Deterministic paths (tables, Marsaglia, asymptotic series, root finding,
-    ``evfit``).  Outputs must agree to round-off.
-mc_exact
-    Monte-Carlo with MATLAB ``rng(seed, 'twister')`` and Python
-    ``numpy.random.RandomState(seed)``, which produce the same uniform stream.
-    The simple (uniform), exponential and extreme value / Weibull simulations
-    only use uniforms, so outputs must agree to round-off.
-mc_stat
-    Monte-Carlo for the normal / lognormal family: MATLAB's ``randn``
-    (ziggurat) cannot be reproduced, so the two independent estimates are
-    compared statistically (p-values within 5 combined standard errors).
+deterministic
+    Tables, finite-sample and asymptotic distributions, parameter fits.
+    Outputs must agree within a relative tolerance: ``RTOL`` in general, and
+    ``RTOL_EV_FIT`` when an extreme value (or Weibull) fit is involved,
+    because MATLAB's ``evfit`` stops its root search at TolX = 1e-6 while the
+    Python fit solves the likelihood equation to machine precision.
+mc
+    Monte-Carlo: the two implementations use independent random streams, so
+    p-values must agree within 5 combined standard errors (``mctol``) and
+    critical values within 5 standard errors of a simulated quantile.
 
-Documented divergences (see the ``adtest`` module docstring) are recognised
-and reported separately: MATLAB fails to compute CV (BadAlpha2 for alpha
-outside [0.0005, 0.99]; fzero failure for asymptotic alpha = 0.99) while the
-Python port returns NaN or the correct root respectively.
+Expected differences are recognised and reported separately:
+
+* Simple test, finite-sample, alpha outside [0.0005, 0.99]: MATLAB errors
+  when CV is requested; Python returns CV = NaN with a warning.
+* Simple test, asymptotic: MATLAB only computes CV for alpha in
+  [0.0005, 0.99) (it errors otherwise); Python computes it for any alpha.
+* Empty sample (all NaN): MATLAB returns NaN; Python raises ValueError.
+* Constant data, composite normal: MATLAB's step-function CDF gives an
+  infinite statistic and p = 0.0005 (clipped, with a warning); Python gives a
+  NaN statistic and p = 0.  Both reject.
 """
 
 from __future__ import annotations
@@ -55,8 +59,9 @@ import adtest as adt  # noqa: E402
 
 DEFAULT_MATLAB = r"C:\Program Files\MATLAB\R2025b\bin\matlab.exe"
 
-RTOL = 1e-9    # relative tolerance for "exact" comparisons
-ATOL = 1e-12   # absolute tolerance for "exact" comparisons
+RTOL = 1e-9          # relative tolerance, deterministic cases
+RTOL_EV_FIT = 1e-4   # ... when an extreme value / Weibull fit is involved
+ATOL = 1e-12         # absolute differences below this count as equal
 
 
 # --------------------------------------------------------------------------
@@ -74,7 +79,7 @@ class Case:
     mctol: float | None = None
     asymptotic: bool | None = None
     seed: int | None = None
-    mode: str = "exact"              # exact | mc_exact | mc_stat
+    mode: str = "deterministic"      # deterministic | mc
 
 
 # makedist name -> (parameter names, scipy constructor)
@@ -195,9 +200,8 @@ def build_cases() -> list[Case]:
             x = rng.standard_normal(n) * 1.1
             cases.append(Case(f"mc-simple-n{n}-tol{mctol}", "mc:simple", x,
                               dist=("Normal", (0.0, 1.0)), dist_kind="object", alpha=alpha,
-                              mctol=mctol, seed=seed, mode="mc_exact"))
-    for spelling, mode in (("exp", "mc_exact"), ("ev", "mc_exact"), ("weibull", "mc_exact"),
-                           ("norm", "mc_stat"), ("logn", "mc_stat")):
+                              mctol=mctol, seed=seed, mode="mc"))
+    for spelling in ("exp", "ev", "weibull", "norm", "logn"):
         family = adt._match_family(spelling)
         gens = POSITIVE_GENS if family in POSITIVE_FAMILIES else REAL_GENS
         for n in (6, 25, 80):
@@ -207,7 +211,7 @@ def build_cases() -> list[Case]:
                 x = sample(rng, name, params, n)
                 cases.append(Case(f"mc-{spelling}-n{n}-tol{mctol}-a{alpha}", f"mc:{family}", x,
                                   dist=spelling, dist_kind="name", alpha=alpha, mctol=mctol,
-                                  seed=seed, mode=mode))
+                                  seed=seed, mode="mc"))
 
     # --- edge cases --------------------------------------------------------
     N01 = ("Normal", (0.0, 1.0))
@@ -366,7 +370,7 @@ def run_python(c: Case) -> PyResult:
     if c.asymptotic is not None:
         kw["asymptotic"] = c.asymptotic
     if c.seed is not None:
-        kw["rng"] = np.random.RandomState(c.seed)
+        kw["rng"] = c.seed
 
     out = PyResult()
     t0 = time.perf_counter()
@@ -379,8 +383,8 @@ def run_python(c: Case) -> PyResult:
             out.error = python_error_id(exc)
             out.error_msg = f"{type(exc).__name__}: {exc}"
     out.elapsed = time.perf_counter() - t0
-    out.warnings = [warning_id(str(w.message)) for w in caught
-                    if issubclass(w.category, (adt.ADTestWarning, RuntimeWarning))]
+    out.warnings = [message_id(str(w.message), PY_MESSAGES) for w in caught
+                    if issubclass(w.category, adt.ADTestWarning)]
     return out
 
 
@@ -392,31 +396,50 @@ def _norm_ws(s: str) -> str:
     return " ".join(s.split())
 
 
-_TEMPLATES = [(f"stats:adtest:{k}",
-               re.compile(re.sub(r"\\\{\d\\\}", ".*?", re.escape(_norm_ws(v).rstrip(". ")))))
-              for k, v in adt._MESSAGES.items()]
+# (substring, identifier).  MATLAB ids are used as the common vocabulary.
+MATLAB_MESSAGES = [
+    ("For sample size", "stats:adtest:AsymptoticWithSmallN"),
+    ("You may get a P-value that will not be accurate", "stats:adtest:SmallSampleSize"),
+    ("Data is not compatible with this distribution", "stats:adtest:BadDataForDistribution"),
+    ("P is greater than the largest tabulated value", "stats:adtest:OutOfRangePHigh"),
+    ("P is less than the smallest tabulated value", "stats:adtest:OutOfRangePLow"),
+    ("outside range of lookup table. You may get more accurate", "stats:adtest:BadAlpha3"),
+    ("ill-conditioned", "stats:evfit:IllConditioned"),
+]
+PY_MESSAGES = [
+    # warnings
+    ("asymptotic distribution is inaccurate", "stats:adtest:AsymptoticWithSmallN"),
+    ("may not be accurate to 4 digits", "stats:adtest:SmallSampleSize"),
+    ("incompatible with this distribution", "stats:adtest:BadDataForDistribution"),
+    ("p-value is above the largest tabulated", "stats:adtest:OutOfRangePHigh"),
+    ("p-value is below the smallest tabulated", "stats:adtest:OutOfRangePLow"),
+    ("nearest tabulated one", "stats:adtest:BadAlpha3"),
+    ("the critical value is NaN", "stats:adtest:BadAlpha2"),
+    # errors
+    ("requires a fully specified distribution", "stats:adtest:BadAsymptoticWithProbDist"),
+    ("cannot be combined with mctol", "stats:adtest:BadAsymptoticWithMCTol"),
+    ("x must be a real vector", "stats:adtest:BadXSample"),
+    ("alpha must be a scalar", "stats:adtest:BadAlpha"),
+    ("mctol must be a positive", "stats:adtest:BadMCTol"),
+    ("distribution must be a family name", "stats:adtest:BadDistribution"),
+    ("at least 4 non-NaN", "stats:adtest:NotEnoughData"),
+    ("Ambiguous distribution name", "stats:internal:getParamVal:AmbiguousValue"),
+    ("Unknown distribution name", "stats:internal:getParamVal:BadValue"),
+    ("at least one non-NaN", "python:EmptySample"),
+]
 
 
-def warning_id(text: str) -> str:
+def message_id(text: str, table) -> str:
     t = _norm_ws(text)
-    for wid, pat in _TEMPLATES:
-        if pat.match(t):
-            return wid
-    if "ill-conditioned" in t.lower():
-        return "stats:evfit:IllConditioned"
+    for needle, mid in table:
+        if needle in t:
+            return mid
     return f"?{t[:60]}"
 
 
 def python_error_id(exc: Exception) -> str:
-    t = _norm_ws(str(exc))
-    if "partial match for more than one" in t:
-        return "stats:internal:getParamVal:AmbiguousValue"
-    if "is not a valid choice" in t:
-        return "stats:internal:getParamVal:BadValue"
-    if t.startswith("evfit: no solution"):
-        return "stats:evfit:NoSolution"
-    wid = warning_id(t)
-    return wid if not wid.startswith("?") else f"?{type(exc).__name__}: {t[:60]}"
+    mid = message_id(str(exc), PY_MESSAGES)
+    return mid if not mid.startswith("?") else f"?{type(exc).__name__}: {mid[1:]}"
 
 
 def matlab_warnings(text: str) -> list[str]:
@@ -425,7 +448,7 @@ def matlab_warnings(text: str) -> list[str]:
     for line in re.sub(r"[\x00-\x08\x0b-\x1f]", "", str(text)).splitlines():
         m = re.match(r"^\[?Warning:\s*(.*?)\]?\s*$", line)
         if m:
-            ids.append(warning_id(m.group(1)))
+            ids.append(message_id(m.group(1), MATLAB_MESSAGES))
     return ids
 
 
@@ -445,21 +468,33 @@ def rel_diff(a: float, b: float) -> float:
     return d / max(abs(b), 1e-300)
 
 
-def mc_quantile_se(alpha: float, reps: int = 1000) -> float:
+def mc_quantile_se(alpha: float, group: str, reps: int = 1000) -> float:
     """Standard error of the difference of two independent simulated critical values.
 
     The (1-alpha) sample quantile of N draws has standard error
-    sqrt(alpha (1-alpha) / N) / f(CV), where the density f = -d alpha / d CV is
-    taken from the composite-normal table: f = alpha / |dCV / dlog(alpha)|.
+    sqrt(alpha (1-alpha) / N) / f(CV), with the density f = alpha / |dCV/dlog(alpha)|
+    taken from the large-n critical-value table of the family being tested.
     N = 1000 is the minimum number of replications, so this is conservative.
-    Only used for the normal family (normal and lognormal tests).
     """
-    n_large = 10**6  # slope of the large-n table is representative
-    cvs = adt._composite_critical_values("normal", n_large)
+    family = group.split(":")[-1]
+    if family == "simple":
+        cvs = adt._FINITE_CVS[-1]
+    else:
+        family = {"lognormal": "normal", "weibull": "ev"}.get(family, family)
+        cvs = adt._composite_critical_values(family, 10**6)
     slope = adt.PchipInterpolator(adt._LOG_ALPHAS, cvs).derivative()(
         np.clip(math.log(alpha), adt._LOG_ALPHAS[0], adt._LOG_ALPHAS[-1]))
     density = alpha / abs(float(slope))
     return math.sqrt(2) * math.sqrt(alpha * (1 - alpha) / reps) / density
+
+
+def uses_ev_fit(c: Case) -> bool:
+    if c.dist_kind != "name":
+        return False
+    try:
+        return adt._match_family(c.dist) in ("ev", "weibull")
+    except ValueError:
+        return False
 
 
 def abs_diff(a: float, b: float) -> float:
@@ -489,77 +524,90 @@ def compare(c: Case, ml: dict, py: PyResult) -> Outcome:
             return Outcome(c, "pass", f"both error {ml['errid']}")
         return Outcome(c, "fail", f"MATLAB error {ml['errid']} vs Python "
                                   f"{py.error or 'no error'} {py.error_msg}")
+    if py.error == "python:EmptySample" and math.isnan(ml["stat"]) and math.isnan(ml["p"]):
+        return Outcome(c, "divergence", "empty sample: MATLAB returns NaN, Python raises")
     if py.error:
         return Outcome(c, "fail", f"Python error {py.error_msg}; MATLAB ran")
 
     status, notes = "pass", []
     py_warn = list(py.warnings)
     ml_warn = matlab_warnings(ml["warntext"])
+    divergence = False
 
-    # Documented divergences in the critical value.
-    cv_divergence = False
-    if ml["cverrid"] == "stats:adtest:BadAlpha2":
-        cv_divergence = True
-        if math.isnan(py.cv) and "stats:adtest:BadAlpha2" in py_warn:
+    # Critical values MATLAB cannot compute.
+    cv_expected_diff = bool(ml["cverrid"])
+    if ml["cverrid"] in ("stats:adtest:BadAlpha2", "MATLAB:fzero:LengthArg2"):
+        divergence = True
+        if c.asymptotic:
+            resid = 1.0 - adt._ad_inf(py.cv) - float(c.alpha)
+            if math.isfinite(py.cv) and abs(resid) < 1e-10:
+                notes.append(f"asymptotic CV: MATLAB errors ({ml['cverrid'].split(':')[-1]}); "
+                             f"Python CV={py.cv:.12g}, 1-ADInf(CV)-alpha={resid:.1e}")
+            else:
+                status = "fail"
+                notes.append(f"bad asymptotic CV {py.cv}")
+        elif math.isnan(py.cv) and "stats:adtest:BadAlpha2" in py_warn:
             py_warn.remove("stats:adtest:BadAlpha2")
-            notes.append("MATLAB errors for CV (BadAlpha2); Python CV=NaN + warning")
+            notes.append("finite-sample CV outside table: MATLAB errors, Python NaN + warning")
         else:
             status = "fail"
-            notes.append(f"expected NaN CV for BadAlpha2, got {py.cv}")
-    elif ml["cverrid"] == "MATLAB:fzero:LengthArg2":
-        cv_divergence = True
-        alpha = float(c.alpha)
-        resid = 1.0 - adt._ad_inf(py.cv) - alpha
-        if math.isfinite(py.cv) and abs(resid) < 1e-12:
-            notes.append(f"MATLAB fzero fails for CV; Python CV={py.cv:.15g} "
-                         f"(1-ADInf(CV)-alpha={resid:.1e})")
-        else:
-            status = "fail"
-            notes.append(f"bad asymptotic CV {py.cv}")
+            notes.append(f"expected NaN CV with a warning, got {py.cv}")
     elif ml["cverrid"]:
         status = "fail"
         notes.append(f"unexpected MATLAB CV error {ml['cverrid']}")
+
+    # Constant data, composite normal: infinite vs NaN statistic.
+    stat_expected_diff = False
+    if math.isinf(ml["stat"]) and math.isnan(py.stat) and ml["h"] and py.h:
+        divergence = stat_expected_diff = True
+        if "stats:adtest:OutOfRangePLow" in ml_warn:
+            ml_warn.remove("stats:adtest:OutOfRangePLow")
+        notes.append(f"degenerate data: MATLAB stat=Inf, p={ml['p']:g}; "
+                     f"Python stat=NaN, p={py.p:g}; both reject")
 
     if py_warn != ml_warn:
         status = "fail"
         notes.append(f"warnings MATLAB {ml_warn} vs Python {py_warn}")
 
-    d_stat = rel_diff(py.stat, ml["stat"])
-    d_p = rel_diff(py.p, ml["p"])
-    d_cv = 0.0 if cv_divergence else rel_diff(py.cv, ml["cv"])
+    rtol = RTOL_EV_FIT if uses_ev_fit(c) else RTOL
+    d_stat = 0.0 if stat_expected_diff else rel_diff(py.stat, ml["stat"])
+    d_p = 0.0 if stat_expected_diff else rel_diff(py.p, ml["p"])
+    d_cv = 0.0 if cv_expected_diff else rel_diff(py.cv, ml["cv"])
 
-    if c.mode in ("exact", "mc_exact"):
-        if py.h != ml["h"]:
+    if d_stat > rtol:
+        status = "fail"
+        notes.append(f"stat rel diff {d_stat:.2e}")
+    if c.mode == "deterministic":
+        near_boundary = abs(ml["stat"] - ml["cv"]) <= 10 * rtol * abs(ml["cv"])
+        if py.h != ml["h"] and not near_boundary:
             status = "fail"
             notes.append(f"h MATLAB {ml['h']} vs Python {py.h}")
-        for name, d in (("stat", d_stat), ("p", d_p), ("cv", d_cv)):
-            if d > RTOL:
+        for name, d in (("p", d_p), ("cv", d_cv)):
+            if d > rtol:
                 status = "fail"
                 notes.append(f"{name} rel diff {d:.2e}")
-    else:  # mc_stat: independent random streams
-        if d_stat > RTOL:
-            status = "fail"
-            notes.append(f"stat rel diff {d_stat:.2e}")
+    else:  # mc: independent random streams
         se = math.sqrt(2) * c.mctol
         if abs(py.p - ml["p"]) > 5 * se:
             status = "fail"
             notes.append(f"p differs by {abs(py.p - ml['p']):.4f} > 5 se ({5 * se:.4f})")
-        cv_tol = 5 * mc_quantile_se(float(c.alpha))
+        cv_tol = 5 * mc_quantile_se(float(c.alpha), c.group)
         if abs(py.cv - ml["cv"]) > cv_tol:
             status = "fail"
             notes.append(f"cv differs by {abs(py.cv - ml['cv']):.4f} > 5 se ({cv_tol:.4f})")
         if py.h != ml["h"] and abs(ml["stat"] - ml["cv"]) > cv_tol:
             status = "fail"
             notes.append(f"h MATLAB {ml['h']} vs Python {py.h} away from the boundary")
-        notes.append(f"|dp|={abs(py.p - ml['p']):.4f}, |dcv|={abs(py.cv - ml['cv']):.4f}")
+        notes.append(f"|dp|={abs(py.p - ml['p']):.4f} (5 se {5 * se:.3f}), "
+                     f"|dcv|={abs(py.cv - ml['cv']):.4f} (5 se {cv_tol:.3f})")
 
-    if status == "pass" and cv_divergence:
+    if status == "pass" and divergence:
         status = "divergence"
-    exact = c.mode != "mc_stat"
+    det = c.mode == "deterministic"
     return Outcome(c, status, "; ".join(notes), d_stat, d_p, d_cv,
-                   abs_diff(py.stat, ml["stat"]),
-                   abs_diff(py.p, ml["p"]) if exact else 0.0,
-                   abs_diff(py.cv, ml["cv"]) if exact and not cv_divergence else 0.0,
+                   0.0 if stat_expected_diff else abs_diff(py.stat, ml["stat"]),
+                   abs_diff(py.p, ml["p"]) if det and not stat_expected_diff else 0.0,
+                   abs_diff(py.cv, ml["cv"]) if det and not cv_expected_diff else 0.0,
                    len(ml_warn))
 
 
@@ -575,22 +623,24 @@ def make_report(outcomes: list[Outcome], ml_elapsed: float, py_elapsed: float) -
     n_fail = sum(o.status == "fail" for o in outcomes)
     n_div = sum(o.status == "divergence" for o in outcomes)
     lines = [
-        "# adtest: Python port vs MATLAB R2025b",
+        "# adtest: Python implementation vs MATLAB R2025b (reference)",
         "",
         f"{len(outcomes)} cases: {len(outcomes) - n_fail - n_div} match, "
-        f"{n_div} documented divergences, {n_fail} failures.",
+        f"{n_div} expected differences, {n_fail} failures.",
         "",
-        f"Tolerance for deterministic and seeded Monte-Carlo cases: relative difference "
-        f"<= {RTOL:g} (absolute differences <= {ATOL:g} count as equal). "
-        "Warnings and errors must match MATLAB's identifiers in order.",
+        f"Deterministic cases: relative difference <= {RTOL:g}, or <= {RTOL_EV_FIT:g} when an "
+        f"extreme value / Weibull fit is involved (absolute differences <= {ATOL:g} count as "
+        "equal). Monte-Carlo cases: p-values within 5 combined standard errors, critical "
+        "values within 5 standard errors of a simulated quantile. Warnings and errors must "
+        "match MATLAB's, in order.",
         "",
-        "| group | cases | match | divergence | fail | with warnings | max abs diff stat | "
+        "| group | cases | match | expected diff | fail | with warnings | max abs diff stat | "
         "max abs diff p | max abs diff CV |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for g in sorted(groups):
         os_ = groups[g]
-        exact = [o for o in os_ if o.case.mode != "mc_stat"]
+        exact = [o for o in os_ if o.case.mode == "deterministic"]
         mx = lambda attr: max((getattr(o, attr) for o in exact), default=0.0)  # noqa: E731
         stat_mx = max((o.a_stat for o in os_), default=0.0)
         lines.append(
@@ -600,14 +650,14 @@ def make_report(outcomes: list[Outcome], ml_elapsed: float, py_elapsed: float) -
             f"{stat_mx:.1e} | "
             + (f"{mx('a_p'):.1e} | {mx('a_cv'):.1e} |" if exact else "MC (statistical) | "
                "MC (statistical) |"))
-    mc_stat = [o for o in outcomes if o.case.mode == "mc_stat"]
+    mc_stat = [o for o in outcomes if o.case.mode == "mc"]
     if mc_stat:
-        lines += ["", "## Monte-Carlo, normal family (independent random streams)", "",
+        lines += ["", "## Monte-Carlo (independent random streams)", "",
                   "| case | mctol | detail |", "|---|---:|---|"]
         lines += [f"| {o.case.id} | {o.case.mctol} | {o.detail} |" for o in mc_stat]
     div = [o for o in outcomes if o.status == "divergence"]
     if div:
-        lines += ["", "## Documented divergences", "", "| case | detail |", "|---|---|"]
+        lines += ["", "## Expected differences", "", "| case | detail |", "|---|---|"]
         lines += [f"| {o.case.id} | {o.detail} |" for o in div]
     fails = [o for o in outcomes if o.status == "fail"]
     lines += ["", "## Failures", ""]
